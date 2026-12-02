@@ -321,6 +321,103 @@ def _():
         raise AssertionError("damaged delta block was accepted")
 
 
+@check("decompression bombs are refused before they expand (zstd, zlib, delta, bcj)")
+def _():
+    import tracemalloc, zlib, zstandard
+    c = hs.BlockCodec()
+    big = 256 << 20                      # 256 MiB of zeros packs into a few KiB
+    zf = zstandard.ZstdCompressor(level=1).compress(bytes(big))
+    zl = zlib.compress(bytes(64 << 20), 9)
+    cases = [(hs.CODEC_ZSTD, zf), (hs.CODEC_DELTA, bytes([1]) + zf), (hs.CODEC_BCJ, zf), (hs.CODEC_ZLIB, zl)]
+    tracemalloc.start()
+    for codec, payload in cases:
+        hdr = hs.HDR.pack(hs.BLOCK_MAGIC, codec, 100, len(payload), 0)   # header claims 100 bytes
+        try:
+            c.decode_block(hdr, payload, 0)
+        except hs.IntegrityError:
+            pass
+        else:
+            raise AssertionError(f"codec {codec} accepted a bomb")
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 16 << 20, peak
+
+
+@check("fast x86 filter matches the original byte-by-byte loop")
+def _():
+    def bcj_ref(data, encode):
+        b = bytearray(data); i, n = 0, len(b) - 5
+        while i <= n:
+            if b[i] not in (0xE8, 0xE9):
+                i += 1; continue
+            rel = int.from_bytes(b[i + 1:i + 5], "little")
+            val = (rel + i + 5) & 0xFFFFFFFF if encode else (rel - (i + 5)) & 0xFFFFFFFF
+            b[i + 1:i + 5] = val.to_bytes(4, "little"); i += 5
+        return bytes(b)
+    r = random.Random(11)
+    for n in list(range(0, 24)) + [4095, 70_001]:
+        for d in (bytes(r.randrange(256) for _ in range(n)), b"\xe9" * n,
+                  bytes(r.choice((0xE8, 0xE9, 0, 0xFF)) for _ in range(n))):
+            for enc in (True, False):
+                assert hs._bcj_convert(d, enc) == bcj_ref(d, enc), (n, enc)
+            for st in range(1, 9):
+                enc = hs._delta_encode(d, st)
+                assert hs._delta_decode(enc, st) == d, (n, st)
+
+
+@check("restore refuses Windows device names, trailing dots and escaping paths")
+def _():
+    for bad in ("../x", "a/../../x", "/abs", "a//b", "a/./b", "nul\0x"):
+        try:
+            hs._safe_parts(bad)
+        except hs.IntegrityError:
+            continue
+        raise AssertionError(bad)
+    saved = hs.os.name
+    try:
+        hs.os.name = "nt"
+        for bad in ("CON", "dir/nul.txt", "Com1.log", "lpt9", "a/b.", "a/b ", "c:x", "x:stream", "aux .txt"):
+            try:
+                hs._safe_parts(bad)
+            except hs.IntegrityError:
+                continue
+            raise AssertionError(bad)
+        for ok in ("console.txt", "connect", "a/b.c", "COM10", ".hidden"):
+            hs._safe_parts(ok)
+    finally:
+        hs.os.name = saved
+
+
+@check("store text cannot drive the terminal in `list`")
+def _():
+    assert hs._printable("plain label") == "plain label"
+    out = hs._printable("x\x1b]0;owned\x07\r\nhidden")
+    assert "\x1b" not in out and "\r" not in out and "\x07" not in out and "\\x1b" in out
+
+
+@check("a failed pack keeps the existing store; the store is never read into itself")
+def _():
+    src = os.path.join(TMP, "atomic"); tree(src, {"a.txt": text(50_000, 21)})
+    store = os.path.join(TMP, "atomic.hcs")
+    w = hs.StoreWriter(store); w.add_tree(src); w.close()
+    before = open(store, "rb").read()
+    w = hs.StoreWriter(store)
+    assert open(store, "rb").read() == before         # not truncated while the new one is written
+    w.abort()
+    assert open(store, "rb").read() == before and not os.path.exists(store + ".hcs-partial")
+    inner = os.path.join(src, "self.hcs")
+    for append in (False, True, True):
+        w = hs.StoreWriter(inner, append=append); w.add_tree(src); w.close()
+    with hs.StoreReader(inner) as r:
+        assert [[e.path for e in s.entries] for s in r.snapshots] == [["a.txt"]] * 3
+
+
+@check("unreadable store errors are reported, not a traceback")
+def _():
+    bad = os.path.join(TMP, "missing-dir", "nope.hcs")
+    assert hs.main(["verify", bad]) == 1
+
+
 if __name__ == "__main__":
     shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nall {len(passed)} checks passed")

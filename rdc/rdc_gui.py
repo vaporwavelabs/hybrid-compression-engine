@@ -97,10 +97,11 @@ def file_uri_to_path(uri):
 
 
 def find_rdc4(settings):
+    # Not the current folder: the window runs whatever rdc4.py it finds, and the folder a
+    # shortcut or double-click starts in (often Downloads) is not a trusted place for code.
     candidates = [
         settings.get('rdc4_path', ''),
         os.path.join(HERE, 'rdc4.py'),
-        os.path.join(os.getcwd(), 'rdc4.py'),
         os.path.join(os.path.expanduser('~'), 'rdc', 'research-data-compress-v3.1.6', 'rdc4.py'),
     ]
     for c in candidates:

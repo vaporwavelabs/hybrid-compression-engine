@@ -323,7 +323,9 @@ def _delta_decode(data: bytes, stride: int) -> bytes:
     a = np.frombuffer(data, dtype=np.uint8)
     out = np.empty(len(a), dtype=np.uint8)
     for lane in range(min(stride, len(a))):
-        out[lane::stride] = np.cumsum(np.asarray(a[lane::stride], dtype=np.int64), dtype=np.int64)
+        # uint8 accumulation wraps mod 256, which is exactly the inverse of
+        # _delta_encode, without an 8x int64 temporary.
+        np.cumsum(a[lane::stride], dtype=np.uint8, out=out[lane::stride])
     return out.tobytes()
 
 
@@ -331,18 +333,27 @@ def _bcj_convert(data: bytes, encode: bool) -> bytes:
     """x86 call/jump filter (E8/E9 rel32). Encoding turns each relative
     displacement into an absolute one so calls to the same place look alike
     to the compressor; decoding subtracts the position again. Every E8/E9 is
-    converted, so the transform is its own inverse up to the direction."""
-    b = bytearray(data)
-    i, n = 0, len(b) - 5
-    while i <= n:
-        if b[i] != 0xE8 and b[i] != 0xE9:
-            i += 1
-            continue
-        rel = int.from_bytes(b[i + 1:i + 5], "little")
-        val = (rel + i + 5) & 0xFFFFFFFF if encode else (rel - (i + 5)) & 0xFFFFFFFF
-        b[i + 1:i + 5] = val.to_bytes(4, "little")
-        i += 5
-    return bytes(b)
+    converted, so the transform is its own inverse up to the direction.
+
+    An opcode is converted when it has 4 bytes after it, and scanning resumes
+    5 bytes later. The conversion only changes those 4 skipped bytes, so the
+    opcode positions can be found on the input up front (non-overlapping
+    regex matches skip exactly the same way) and converted in one numpy pass.
+    Same output as a byte-by-byte loop, far fewer Python steps."""
+    pos = np.fromiter((m.start() for m in _BCJ_OP.finditer(data)), dtype=np.int64)
+    if not len(pos):
+        return bytes(data)
+    b = np.frombuffer(data, dtype=np.uint8).copy()
+    idx = pos[:, None] + np.arange(1, 5)
+    rel = b[idx].copy().view("<u4").ravel()
+    adj = (pos + 5).astype(np.uint32)
+    with np.errstate(over="ignore"):
+        val = rel + adj if encode else rel - adj
+    b[idx] = val.astype("<u4").view(np.uint8).reshape(-1, 4)
+    return b.tobytes()
+
+
+_BCJ_OP = re.compile(rb"[\xe8\xe9]....", re.S)
 
 
 def _bcj_likely(sample: bytes) -> bool:
@@ -354,6 +365,28 @@ def _bcj_likely(sample: bytes) -> bool:
     if len(a) < 64:
         return False
     return int(np.count_nonzero((a == 0xE8) | (a == 0xE9))) >= max(8, len(a) // 48)
+
+
+def _zstd_bounded(dec, payload: bytes, olen: int, off: int) -> bytes:
+    """Decompress one zstd frame without ever producing more than `olen`
+    bytes. max_output_size alone is not enough: python-zstandard ignores it
+    when the frame header records a content size and allocates that size
+    instead, so a tiny crafted block could otherwise expand to gigabytes
+    before the length check. Frames written by this tool always record
+    their size, so it must equal the block header's orig_len."""
+    size = zstd.frame_content_size(payload)
+    if size != -1 and size != olen:
+        raise IntegrityError(f"zstd frame size {size} does not match block header at {off}")
+    return dec.decompress(payload, max_output_size=olen)
+
+
+def _zlib_bounded(payload: bytes, olen: int, off: int) -> bytes:
+    """zlib.decompress has no output limit; stop one byte past `olen`."""
+    d = zlib.decompressobj()
+    data = d.decompress(payload, olen + 1)
+    if len(data) > olen or not d.eof or d.unconsumed_tail:
+        raise IntegrityError(f"zlib block at {off} does not match its header")
+    return data
 
 
 class NeuralCodec:
@@ -507,7 +540,7 @@ class BlockCodec:
             if codec == CODEC_RAW:
                 data = payload
             elif codec == CODEC_ZLIB:
-                data = zlib.decompress(payload)
+                data = _zlib_bounded(payload, olen, off)
             elif codec == CODEC_ZSTD:
                 if not self.zd:
                     raise IntegrityError("zstd block but zstandard not installed")
@@ -516,7 +549,7 @@ class BlockCodec:
                     if not self.zd_dict:
                         raise IntegrityError(f"dictionary block missing for {off}")
                     dec = self.zd_dict
-                data = dec.decompress(payload, max_output_size=olen)
+                data = _zstd_bounded(dec, payload, olen, off)
             elif codec == CODEC_DELTA:
                 if not self.zd:
                     raise IntegrityError("delta block but zstandard not installed")
@@ -525,11 +558,11 @@ class BlockCodec:
                 stride = payload[0]
                 if not 1 <= stride <= 8:
                     raise IntegrityError(f"delta block at {off} has a bad stride ({stride})")
-                data = _delta_decode(self.zd.decompress(payload[1:], max_output_size=olen), stride)
+                data = _delta_decode(_zstd_bounded(self.zd, payload[1:], olen, off), stride)
             elif codec == CODEC_BCJ:
                 if not self.zd:
                     raise IntegrityError("bcj block but zstandard not installed")
-                data = _bcj_convert(self.zd.decompress(payload, max_output_size=olen), False)
+                data = _bcj_convert(_zstd_bounded(self.zd, payload, olen, off), False)
             elif codec == CODEC_NEURAL:
                 data = self.neural.decode(payload, olen)
             else:
@@ -653,19 +686,41 @@ def _norm_path(rel: str) -> str:
     return rel.replace(os.sep, "/") if os.sep != "/" else rel
 
 
+_WIN_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                *(f"{d}{i}" for d in ("COM", "LPT") for i in (*"123456789", "\u00b9", "\u00b2", "\u00b3"))}
+
+
 def _safe_parts(path: str) -> list[str]:
     """Split a manifest path on / or \\ and reject anything that could escape
-    the output directory."""
+    the output directory or, on Windows, open a device or alias another name:
+    drive letters and streams (':'), device names such as CON or nul.txt,
+    and names ending in a dot or space (Windows silently strips those)."""
     parts = re.split(r"[\\/]", path)
-    bad = (not parts or any(p in ("", ".", "..") for p in parts)
-           or (os.name == "nt" and any(":" in p for p in parts)))
+    bad = not parts or any(p in ("", ".", "..") or "\0" in p for p in parts)
+    if not bad and os.name == "nt":
+        bad = any(":" in p or p[-1] in ". " or p.split(".")[0].rstrip(" ").upper() in _WIN_DEVICES
+                  for p in parts)
     if bad:
         raise IntegrityError(f"unsafe path in manifest: {path!r}")
     return parts
 
 
+def _is_junction(path: str) -> bool:
+    """True for a Windows junction (mount-point reparse point); os.walk
+    can follow those (depending on the Python version) though it skips
+    symlinked folders."""
+    try:
+        return getattr(os.lstat(path), "st_reparse_tag", 0) == 0xA0000003
+    except OSError:
+        return False
+
+
 class StoreWriter:
-    """Writes a new store, or (append=True) adds a snapshot to an existing one."""
+    """Writes a new store, or (append=True) adds a snapshot to an existing one.
+
+    A new store is written to '<path>.hcs-partial' and renamed over `path`
+    only after its footer is on disk, so a failed or interrupted `pack`
+    never destroys an existing store at that path."""
 
     def __init__(self, path: str, chunker: FastCDC | None = None, codec: BlockCodec | None = None,
                  pack_target: int = 1 << 20, near_dup_hamming: int = 6,
@@ -702,7 +757,8 @@ class StoreWriter:
             self.pos = self.start = end
             self.created = False
         else:
-            self.f = open(path, "wb")
+            self.tmp_path = path + ".hcs-partial"
+            self.f = open(self.tmp_path, "wb")
             self.f.write(STORE_MAGIC)
             self.pos = self.start = len(STORE_MAGIC)
             self.created = True
@@ -881,6 +937,9 @@ class StoreWriter:
     @staticmethod
     def _walk(root: str):
         for dirpath, dirnames, filenames in os.walk(root):
+            # Like symlinked folders, Windows junctions are not followed: they
+            # can point outside the tree or back into it (an endless walk).
+            dirnames[:] = [d for d in dirnames if not _is_junction(os.path.join(dirpath, d))]
             dirnames.sort()
             for name in sorted(filenames):
                 full = os.path.join(dirpath, name)
@@ -894,7 +953,10 @@ class StoreWriter:
             use_dictionary = self.pack_target <= 64 * 1024
         if not self.label:
             self.label = os.path.abspath(root)
-        files = list(self._walk(root))
+        # Never read the store being written (or its partial file) as input,
+        # e.g. `backup docs docs/backup.hcs`.
+        own = {os.path.normcase(os.path.realpath(p)) for p in (self.path, getattr(self, "tmp_path", None)) if p}
+        files = [f for f in self._walk(root) if os.path.normcase(os.path.realpath(f)) not in own]
         if use_dictionary and self.created and self.pos == len(STORE_MAGIC):
             seen, samples, budget = set(), [], sample_budget
             for full in files:
@@ -987,6 +1049,9 @@ class StoreWriter:
         self.pos += FOOTER.size
         self.f.flush(); os.fsync(self.f.fileno())
         self.f.close()
+        if self.created:
+            os.replace(self.tmp_path, self.path)
+            _fsync_dir(os.path.dirname(os.path.abspath(self.path)))
         self.stats.manifest_bytes = len(block)
         self.stats.store_bytes = self.pos
         self.stats.added_bytes = self.pos - self.start + (len(STORE_MAGIC) if self.created else 0)
@@ -998,12 +1063,28 @@ class StoreWriter:
         try:
             if self.created:
                 self.f.close()
-                os.remove(self.path)
+                os.remove(self.tmp_path)
             else:
                 self.f.truncate(self.start)
                 self.f.close()
         except OSError:
             pass
+
+
+def _fsync_dir(path: str):
+    """Make a rename durable (POSIX); a no-op where folders cannot be opened."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class StoreReader:
@@ -1203,7 +1284,7 @@ class StoreReader:
             n += len(c)
             yield c
         if n != e.size or h.digest() != e.sha256:
-            raise IntegrityError(f"SHA-256 mismatch restoring {e.path}")
+            raise IntegrityError(f"SHA-256 mismatch restoring {e.path!r}")
 
     def read_file(self, e: FileEntry) -> bytes:
         return b"".join(self.iter_file(e))
@@ -1213,8 +1294,8 @@ class StoreReader:
         os.makedirs(root, exist_ok=True)
         for e in self._snapshot(snapshot).entries:
             dest = os.path.realpath(os.path.join(root, *_safe_parts(e.path)))
-            if not dest.startswith(root + os.sep):
-                raise IntegrityError(f"unsafe path in manifest: {e.path}")
+            if dest == root or os.path.commonpath([root, dest]) != root:
+                raise IntegrityError(f"unsafe path in manifest: {e.path!r}")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             tmp = dest + ".hcs-partial"
             try:
@@ -1257,6 +1338,13 @@ class StoreReader:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def _printable(s: str) -> str:
+    """Store text (labels, paths) comes from the store file. Escape control
+    and other non-printable characters so it cannot move the cursor, change
+    colours or hide text when printed to a terminal."""
+    return s if s.isprintable() else "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
 
 
 def _fmt(st: Stats) -> str:
@@ -1329,7 +1417,7 @@ def main(argv) -> int:
                 print(f"{'#':>3}  {'created':19}  {'files':>7}  {'bytes':>15}  source")
                 for i, s in enumerate(r.snapshots, 1):
                     when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s.created)) if s.created else "(v1 store)"
-                    print(f"{i:>3}  {when:19}  {len(s.entries):>7}  {s.input_bytes:>15,}  {s.label}")
+                    print(f"{i:>3}  {when:19}  {len(s.entries):>7}  {s.input_bytes:>15,}  {_printable(s.label)}")
                 print(f"store size {r.end:,} bytes")
             elif a.cmd == "unpack":
                 r.unpack(a.output_dir, a.snapshot)
@@ -1338,8 +1426,8 @@ def main(argv) -> int:
                 n = r.verify()
                 print(f"verified {n} files across {len(r.snapshots)} snapshot(s), all bit-exact")
         return 0
-    except (IntegrityError, ValueError) as e:
-        print(f"error: {e}", file=sys.stderr)
+    except (IntegrityError, ValueError, OSError) as e:
+        print(f"error: {_printable(str(e))}", file=sys.stderr)
         return 1
 
 
