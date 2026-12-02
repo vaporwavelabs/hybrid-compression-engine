@@ -240,6 +240,87 @@ def _():
     assert caught + harmless == 150
 
 
+def x86_like(n, seed):
+    """Bytes shaped like x86 code: short filler runs and E8/E9 calls to a few
+    shared targets, written as rel32 displacements like a real program."""
+    r = random.Random(seed)
+    targets = [r.randrange(0, n) for _ in range(40)]
+    ops = [bytes(r.randrange(256) for _ in range(r.randint(1, 4))) for _ in range(64)]
+    out = bytearray()
+    while len(out) < n - 5:
+        for _ in range(r.randint(1, 3)):
+            out += r.choice(ops)
+        out.append(r.choice((0xE8, 0xE9)))
+        out += ((r.choice(targets) - (len(out) + 4)) & 0xFFFFFFFF).to_bytes(4, "little")
+    return bytes(out[:n])
+
+
+def pcm_like(n_samples, seed):
+    import numpy as np
+    t = np.arange(n_samples)
+    noise = np.random.default_rng(seed).normal(0, 40, (n_samples, 2))
+    wave = 6000 * np.sin(2 * np.pi * 220 * t / 44100)[:, None] + noise
+    return wave.astype("<i2").tobytes()
+
+
+@check("delta and x86 filters invert exactly, including short and edge inputs")
+def _():
+    r5 = random.Random(5)
+    for n in (0, 1, 2, 3, 4, 5, 7, 8, 9, 4096, 65537):
+        data = bytes(r5.randrange(256) for _ in range(n))
+        for stride in range(1, 9):
+            enc = hs._delta_encode(data, stride)
+            assert len(enc) == n and hs._delta_decode(enc, stride) == data, (n, stride)
+        calls = bytes(r5.choice((0xE8, 0xE9, r5.randrange(256))) for _ in range(n))
+        for d in (data, calls, b"\xe8" * n):
+            assert hs._bcj_convert(hs._bcj_convert(d, True), False) == d, n
+
+
+@check("--filters: PCM, bitmap and x86 data use delta/bcj, shrink, and restore bit-exact")
+def _():
+    pcm = pcm_like(600_000, 3)
+    wav = b"RIFF" + (len(pcm) + 36).to_bytes(4, "little") + b"WAVEfmt " + bytes(24) + pcm
+    r9 = random.Random(9)
+    bmp = b"BM" + bytes(52) + bytes(((x * 255 // 800) + r9.randrange(3)) & 0xFF if c == 0 else
+                                    ((y * 255 // 600) + r9.randrange(3)) & 0xFF
+                                    for y in range(600) for x in range(800) for c in (0, 1, 2))
+    files = {"a.wav": wav, "b.bmp": bmp, "prog.bin": x86_like(1_500_000, 4), "notes.txt": text(300_000, 5)}
+    src = os.path.join(TMP, "filt"); tree(src, files)
+    sizes, stats = {}, {}
+    for on in (False, True):
+        store = os.path.join(TMP, f"filt{int(on)}.hcs")
+        w = hs.StoreWriter(store, codec=hs.BlockCodec(filters=on)); w.add_tree(src); stats[on] = w.close()
+        sizes[on] = os.path.getsize(store)
+        out = os.path.join(TMP, f"filt{int(on)}_out")
+        with hs.StoreReader(store) as r:
+            assert r.verify() == len(files)
+            r.unpack(out)
+        same_tree(src, out)
+    assert stats[False].codec_counts["delta"] == stats[False].codec_counts["bcj"] == 0
+    assert stats[True].codec_counts["delta"] > 0 and stats[True].codec_counts["bcj"] > 0, stats[True].codec_counts
+    assert sizes[True] < sizes[False] * 0.9, sizes
+
+
+@check("damaged filter blocks are rejected, not restored wrong")
+def _():
+    c = hs.BlockCodec(filters=True)
+    data = pcm_like(200_000, 6)
+    block, info = c.encode(data)
+    assert info["codec"] == hs.CODEC_DELTA, info
+    hdr, payload = block[:hs.HDR.size], block[hs.HDR.size:]
+    assert c.decode_block(hdr, payload, 0)[0] == data
+    magic, flags, olen, _, crc = hs.HDR.unpack(hdr)
+    other = next(k for k in range(1, 9) if k != payload[0])
+    flipped = bytearray(payload); flipped[len(flipped) // 2] ^= 0x10
+    for bad in (bytes([0]) + payload[1:], bytes([9]) + payload[1:], bytes([other]) + payload[1:],
+                bytes(flipped), b""):
+        try:
+            c.decode_block(hs.HDR.pack(magic, flags, olen, len(bad), crc), bad, 0)
+        except hs.IntegrityError:
+            continue
+        raise AssertionError("damaged delta block was accepted")
+
+
 if __name__ == "__main__":
     shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nall {len(passed)} checks passed")
