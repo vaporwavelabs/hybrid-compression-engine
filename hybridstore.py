@@ -32,8 +32,12 @@ The neural codec is an explicit stub (see NeuralCodec). It is off by default
 because a learned image codec is lossy and the project goal is integrity.
 
 Usage:
-  python hybridstore.py pack   <input_dir> <store_file>       new store (overwrites)
-  python hybridstore.py backup <input_dir> <store_file>       add a snapshot (creates if missing)
+  python hybridstore.py pack   <input_dir> <store_file> [--filters]   new store (overwrites)
+  python hybridstore.py backup <input_dir> <store_file> [--filters]   add a snapshot (creates if missing)
+
+  --filters also tries a byte-delta filter (PCM audio, bitmaps) and an x86
+  call/jump filter (programs) before zstd, kept only when strictly smaller.
+  Off by default: without it, stores are byte-identical to earlier versions.
   python hybridstore.py list   <store_file>
   python hybridstore.py unpack <store_file> <output_dir> [--snapshot N]
   python hybridstore.py verify <store_file>
@@ -72,12 +76,13 @@ assert HDR.size == 16
 MANIFEST_V2 = b"HCM2"               # snapshot manifests; v1 manifests have no magic
 
 CODEC_RAW, CODEC_ZLIB, CODEC_ZSTD, CODEC_NEURAL = 0, 1, 2, 3
+CODEC_DELTA, CODEC_BCJ = 4, 5       # reversible filter, then a zstd frame (see _try_filters)
 CODEC_MASK = 0x07
 FLAG_MEDIA = 0x08                   # payload is media / already-compressed data
 FLAG_MANIFEST = 0x10                # block holds a manifest
 FLAG_DICT = 0x20                    # block holds the trained zstd dictionary
 FLAG_USES_DICT = 0x40               # zstd payload was coded with the dictionary
-CODEC_NAMES = {0: "raw", 1: "zlib", 2: "zstd", 3: "neural"}
+CODEC_NAMES = {0: "raw", 1: "zlib", 2: "zstd", 3: "neural", 4: "delta", 5: "bcj"}
 
 SEGMENT = 8 << 20                   # streaming read size
 WHOLE_MEDIA_MAX = 64 << 20          # media up to this size is stored as one object
@@ -303,6 +308,54 @@ def dhash64(data: bytes) -> int | None:
 # --------------------------------------------------------------------------
 # Codecs
 # --------------------------------------------------------------------------
+def _delta_encode(data: bytes, stride: int) -> bytes:
+    """Byte residual: out[i] = in[i] - in[i - stride] (mod 256). The first
+    `stride` bytes are copied. Same length as the input, and reversible."""
+    a = np.frombuffer(data, dtype=np.uint8)
+    out = np.empty(len(a), dtype=np.uint8)
+    out[:stride] = a[:stride]
+    if len(a) > stride:
+        out[stride:] = a[stride:] - a[:-stride]
+    return out.tobytes()
+
+
+def _delta_decode(data: bytes, stride: int) -> bytes:
+    a = np.frombuffer(data, dtype=np.uint8)
+    out = np.empty(len(a), dtype=np.uint8)
+    for lane in range(min(stride, len(a))):
+        out[lane::stride] = np.cumsum(np.asarray(a[lane::stride], dtype=np.int64), dtype=np.int64)
+    return out.tobytes()
+
+
+def _bcj_convert(data: bytes, encode: bool) -> bytes:
+    """x86 call/jump filter (E8/E9 rel32). Encoding turns each relative
+    displacement into an absolute one so calls to the same place look alike
+    to the compressor; decoding subtracts the position again. Every E8/E9 is
+    converted, so the transform is its own inverse up to the direction."""
+    b = bytearray(data)
+    i, n = 0, len(b) - 5
+    while i <= n:
+        if b[i] != 0xE8 and b[i] != 0xE9:
+            i += 1
+            continue
+        rel = int.from_bytes(b[i + 1:i + 5], "little")
+        val = (rel + i + 5) & 0xFFFFFFFF if encode else (rel - (i + 5)) & 0xFFFFFFFF
+        b[i + 1:i + 5] = val.to_bytes(4, "little")
+        i += 5
+    return bytes(b)
+
+
+def _bcj_likely(sample: bytes) -> bool:
+    """True when an x86 filter is worth probing. Text and random bytes have
+    almost no E8/E9, so they skip the scan."""
+    if sample[:2] == b"MZ" or sample[:4] == b"\x7fELF":
+        return True
+    a = np.frombuffer(sample[:65536], dtype=np.uint8)
+    if len(a) < 64:
+        return False
+    return int(np.count_nonzero((a == 0xE8) | (a == 0xE9))) >= max(8, len(a) // 48)
+
+
 class NeuralCodec:
     """STUB. A learned image codec (e.g. a CompressAI scale-hyperprior model)
     would plug in here. It is deliberately not implemented: such codecs are
@@ -320,14 +373,21 @@ class NeuralCodec:
 
 
 class BlockCodec:
-    def __init__(self, zstd_level=19, zlib_level: int | None = None, media_zstd_level=3):
+    def __init__(self, zstd_level=19, zlib_level: int | None = None, media_zstd_level=3,
+                 filters: bool = False):
         """Default: one zstd pass. zlib_level adds zlib as a second candidate
         (it almost never beats zstd at 19 and costs ~3x zstd-19's time on top);
         without zstandard installed, zlib-9 is used. Media blocks are only
         probed with a fast zstd level, since they are almost always
         incompressible. encode() is safe to call from several threads: each
-        thread gets its own compressor objects."""
+        thread gets its own compressor objects.
+
+        filters=True also tries reversible byte-delta and x86 call/jump
+        filters on generic packs (see _try_filters). Off by default so stores
+        written without it stay byte-identical to earlier versions; readers
+        always understand both filter codecs."""
         self.zstd_level = zstd_level
+        self.filters = filters
         self.media_zstd_level = media_zstd_level
         self.zlib_level = zlib_level if zlib_level is not None else (9 if zstd is None else None)
         self.zd = zstd.ZstdDecompressor() if zstd else None
@@ -377,10 +437,63 @@ class BlockCodec:
             out = fn()
             if len(out) < len(best):
                 best_codec, best = codec, out
+        # Reversible filters, then zstd. Tried only for generic packs: media is
+        # already compressed and manifests/dictionaries stay plain. Kept only
+        # when strictly smaller than `best`.
+        if self.filters and zc and not (flags & (FLAG_MEDIA | FLAG_MANIFEST | FLAG_DICT)) and len(data) >= 4096:
+            filtered = self._try_filters(data, len(best))
+            if filtered is not None:
+                best_codec, best = filtered
         crc = zlib.crc32(data) & 0xFFFFFFFF
         hdr = HDR.pack(BLOCK_MAGIC, flags | best_codec, len(data), len(best), crc)
         return hdr + best, {"codec": best_codec & CODEC_MASK, "dict": bool(best_codec & FLAG_USES_DICT),
                             "raw_fallback": best_codec == CODEC_RAW}
+
+    def _try_filters(self, data: bytes, plain_size: int) -> tuple[int, bytes] | None:
+        """Probe a byte-delta (strides 1..4) and, for x86-like data, the
+        call/jump filter. The probe is zstd level 1 on at most 256 KiB; the
+        winner is compressed at the real level and kept only when it beats
+        the plain candidate. Returns (codec, payload) or None."""
+        zc = self._compressors()[0]
+        if zc is None or zstd is None:
+            return None
+        probe = getattr(self._tls, "probe", None)
+        if probe is None:
+            probe = self._tls.probe = zstd.ZstdCompressor(level=1)
+        sample = data if len(data) <= (256 << 10) else data[:256 << 10]
+        try:
+            base = len(probe.compress(sample))
+        except Exception:
+            return None
+        best: tuple[int, str, int] | None = None
+
+        def consider(kind: str, stride: int, buf: bytes):
+            nonlocal best
+            try:
+                gain = base - len(probe.compress(buf))
+            except Exception:
+                return
+            if best is None or gain > best[0]:
+                best = (gain, kind, stride)
+
+        for stride in (1, 2, 3, 4):
+            consider("delta", stride, _delta_encode(sample, stride))
+        if _bcj_likely(sample):
+            consider("bcj", 0, _bcj_convert(sample, True))
+        if best is None or best[0] < max(32, base // 50):
+            return None
+        try:
+            if best[1] == "delta":
+                out = bytes([best[2]]) + zc.compress(_delta_encode(data, best[2]))
+                codec = CODEC_DELTA
+            else:
+                out = zc.compress(_bcj_convert(data, True))
+                codec = CODEC_BCJ
+        except Exception:
+            return None
+        if len(out) < plain_size:
+            return codec, out
+        return None
 
     def decode_block(self, hdr: bytes, payload: bytes, off: int) -> tuple[bytes, int]:
         """Decode one block given its 16 header bytes and payload."""
@@ -404,6 +517,19 @@ class BlockCodec:
                         raise IntegrityError(f"dictionary block missing for {off}")
                     dec = self.zd_dict
                 data = dec.decompress(payload, max_output_size=olen)
+            elif codec == CODEC_DELTA:
+                if not self.zd:
+                    raise IntegrityError("delta block but zstandard not installed")
+                if not payload:
+                    raise IntegrityError(f"delta block at {off} is empty")
+                stride = payload[0]
+                if not 1 <= stride <= 8:
+                    raise IntegrityError(f"delta block at {off} has a bad stride ({stride})")
+                data = _delta_decode(self.zd.decompress(payload[1:], max_output_size=olen), stride)
+            elif codec == CODEC_BCJ:
+                if not self.zd:
+                    raise IntegrityError("bcj block but zstandard not installed")
+                data = _bcj_convert(self.zd.decompress(payload, max_output_size=olen), False)
             elif codec == CODEC_NEURAL:
                 data = self.neural.decode(payload, olen)
             else:
@@ -1145,12 +1271,13 @@ def _fmt(st: Stats) -> str:
             f"manifest={st.manifest_bytes:,}B")
 
 
-def _write(store: str, src: str, append: bool, level: int = 19, workers: int | None = None) -> int:
+def _write(store: str, src: str, append: bool, level: int = 19, workers: int | None = None,
+           filters: bool = False) -> int:
     if not os.path.isdir(src):
         print(f"error: {src} is not a directory", file=sys.stderr)
         return 2
     t0 = time.time()
-    w = StoreWriter(store, codec=BlockCodec(zstd_level=level), append=append, workers=workers)
+    w = StoreWriter(store, codec=BlockCodec(zstd_level=level, filters=filters), append=append, workers=workers)
     if w.recovered_bytes:
         print(f"note: discarded {w.recovered_bytes:,} bytes left by an interrupted earlier run",
               file=sys.stderr)
@@ -1178,6 +1305,9 @@ def main(argv) -> int:
                        help="zstd level 1-22 (default 19; 9 is ~15x faster for ~10%% less ratio)")
         p.add_argument("--workers", type=int, default=None,
                        help="threads (default: CPU count, max 16; 1 = single-threaded)")
+        p.add_argument("--filters", action="store_true",
+                       help="also try delta (audio/bitmaps) and x86 (programs) filters; smaller "
+                            "stores for that data, which older hybridstore versions cannot read")
     p = sub.add_parser("list", help="list snapshots")
     p.add_argument("store")
     p = sub.add_parser("unpack", help="restore a snapshot (default: newest)")
@@ -1189,9 +1319,11 @@ def main(argv) -> int:
 
     try:
         if a.cmd == "pack":
-            return _write(a.store, a.input_dir, append=False, level=a.level, workers=a.workers)
+            return _write(a.store, a.input_dir, append=False, level=a.level, workers=a.workers,
+                          filters=a.filters)
         if a.cmd == "backup":
-            return _write(a.store, a.input_dir, append=True, level=a.level, workers=a.workers)
+            return _write(a.store, a.input_dir, append=True, level=a.level, workers=a.workers,
+                          filters=a.filters)
         with StoreReader(a.store) as r:
             if a.cmd == "list":
                 print(f"{'#':>3}  {'created':19}  {'files':>7}  {'bytes':>15}  source")
