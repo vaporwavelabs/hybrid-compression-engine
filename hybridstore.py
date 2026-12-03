@@ -38,6 +38,10 @@ Usage:
   --filters also tries a byte-delta filter (PCM audio, bitmaps) and an x86
   call/jump filter (programs) before zstd, kept only when strictly smaller.
   Off by default: without it, stores are byte-identical to earlier versions.
+
+  --jpeg recompresses JPEG photos losslessly (JPEG XL's JPEG transcoding,
+  needs `pip install imagecodecs`): typically 15-20% smaller, and unpack
+  rebuilds the original file byte for byte. Also off by default.
   python hybridstore.py list   <store_file>
   python hybridstore.py unpack <store_file> <output_dir> [--snapshot N]
   python hybridstore.py verify <store_file>
@@ -77,12 +81,13 @@ MANIFEST_V2 = b"HCM2"               # snapshot manifests; v1 manifests have no m
 
 CODEC_RAW, CODEC_ZLIB, CODEC_ZSTD, CODEC_NEURAL = 0, 1, 2, 3
 CODEC_DELTA, CODEC_BCJ = 4, 5       # reversible filter, then a zstd frame (see _try_filters)
+CODEC_JPEG = 6                      # lossless JPEG -> JPEG XL transcode of a one-JPEG media pack
 CODEC_MASK = 0x07
 FLAG_MEDIA = 0x08                   # payload is media / already-compressed data
 FLAG_MANIFEST = 0x10                # block holds a manifest
 FLAG_DICT = 0x20                    # block holds the trained zstd dictionary
 FLAG_USES_DICT = 0x40               # zstd payload was coded with the dictionary
-CODEC_NAMES = {0: "raw", 1: "zlib", 2: "zstd", 3: "neural", 4: "delta", 5: "bcj"}
+CODEC_NAMES = {0: "raw", 1: "zlib", 2: "zstd", 3: "neural", 4: "delta", 5: "bcj", 6: "jpeg"}
 
 SEGMENT = 8 << 20                   # streaming read size
 WHOLE_MEDIA_MAX = 64 << 20          # media up to this size is stored as one object
@@ -389,6 +394,135 @@ def _zlib_bounded(payload: bytes, olen: int, off: int) -> bytes:
     return data
 
 
+# Lossless JPEG recompression. libjxl (through the optional `imagecodecs`
+# package) re-codes a JPEG's own DCT coefficients with a stronger entropy
+# coder and keeps everything else (markers, EXIF, padding, trailing bytes) as
+# reconstruction data, so the exact original file comes back. Nothing is
+# decoded to pixels and nothing is re-quantised: it is not a lossy re-encode.
+#
+# Decoding has to allocate for the image's coefficients (about 3-4 bytes per
+# pixel), which a crafted block could make huge while staying tiny. So the
+# decoder refuses images with more than JPEG_MAX_PIXELS pixels or more than
+# JPEG_PIXELS_PER_BYTE pixels per byte of the JPEG it claims to rebuild, and
+# the writer only transcodes JPEGs inside the same limits (others are stored
+# as before). Real photos are about 2-20 pixels per byte; a flat grey 64 MP
+# JPEG at quality 50 is about 170.
+JPEG_MAX_PIXELS = 1 << 27           # ~134 megapixels, ~450 MB to decode
+JPEG_PIXELS_PER_BYTE = 256
+JPEG_MAX_BYTES = WHOLE_MEDIA_MAX    # only whole-file media is transcoded
+
+_jxl = None
+
+
+def _jxl_codec():
+    """imagecodecs with JPEG XL support, or None. Imported on first use so
+    the store works without it unless --jpeg is used or a store has JPEG
+    blocks."""
+    global _jxl
+    if _jxl is None:
+        try:
+            import imagecodecs
+            _jxl = imagecodecs if imagecodecs.JPEGXL.available else False
+        except Exception:
+            _jxl = False
+    return _jxl or None
+
+
+def jpeg_recompress_available() -> bool:
+    return _jxl_codec() is not None
+
+
+def _jpeg_dims(data: bytes) -> tuple[int, int] | None:
+    """(width, height) from a baseline/progressive Huffman JPEG's SOF marker,
+    or None when the stream is not one libjxl can transcode (arithmetic
+    coding, lossless/hierarchical modes, malformed markers)."""
+    if data[:2] != b"\xff\xd8":
+        return None
+    i, n = 2, len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            return None
+        m = data[i + 1]
+        if m == 0xFF:                      # fill byte
+            i += 1
+            continue
+        if m in (0x01,) or 0xD0 <= m <= 0xD7:
+            i += 2
+            continue
+        seg = (data[i + 2] << 8) | data[i + 3]
+        if seg < 2:
+            return None
+        if m in (0xC0, 0xC1, 0xC2):
+            if i + 9 > n:
+                return None
+            h = (data[i + 5] << 8) | data[i + 6]
+            w = (data[i + 7] << 8) | data[i + 8]
+            return (w, h) if w and h else None
+        if 0xC3 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+            return None                    # lossless / hierarchical / arithmetic
+        if m in (0xD9, 0xDA):              # EOI or scan before any frame header
+            return None
+        i += 2 + seg
+    return None
+
+
+def _jpeg_pixels_ok(w: int, h: int, jpeg_len: int) -> bool:
+    px = w * h
+    return 0 < px <= JPEG_MAX_PIXELS and px <= JPEG_PIXELS_PER_BYTE * jpeg_len
+
+
+def _jpeg_encode(jpeg: bytes) -> bytes | None:
+    """JPEG XL transcode of `jpeg`, or None when it is not possible, not
+    within the decoder's limits, or does not rebuild the exact input."""
+    ic = _jxl_codec()
+    if ic is None or not 0 < len(jpeg) <= JPEG_MAX_BYTES:
+        return None
+    dims = _jpeg_dims(jpeg)
+    if dims is None or not _jpeg_pixels_ok(*dims, len(jpeg)):
+        return None
+    try:
+        out = ic.jpegxl_encode_jpeg(jpeg)
+        _jxl_check(ic, out, len(jpeg), 0)
+        back = ic.jpegxl_decode_jpeg(out, out=bytearray(len(jpeg)))
+    except Exception:
+        return None
+    return out if bytes(back) == jpeg else None
+
+
+def _jxl_check(ic, payload: bytes, jpeg_len: int, off: int):
+    """Header checks done before any JPEG XL decode (see the limits above)."""
+    try:
+        info = ic.jpegxl_info(payload)
+    except Exception as e:
+        raise IntegrityError(f"jpeg block at {off} is not valid JPEG XL: {e}") from e
+    shape = info.get("shape") or ()
+    if len(shape) < 2 or info.get("frames") != 1 or info.get("animation"):
+        raise IntegrityError(f"jpeg block at {off} has an unexpected layout")
+    if not _jpeg_pixels_ok(int(shape[1]), int(shape[0]), jpeg_len):
+        raise IntegrityError(f"jpeg block at {off} claims {shape[1]}x{shape[0]} pixels; over the limit")
+
+
+def _jpeg_decode(payload: bytes, olen: int, off: int) -> bytes:
+    """Rebuild the one-JPEG pack (count, length, JPEG) a CODEC_JPEG block
+    stores. Output is written into an olen-sized buffer and libjxl stops if
+    it would need more."""
+    ic = _jxl_codec()
+    if ic is None:
+        raise IntegrityError("store has JPEG-recompressed blocks; install imagecodecs to read it "
+                             "(pip install imagecodecs)")
+    jlen = olen - 8
+    if not 0 < jlen <= JPEG_MAX_BYTES:
+        raise IntegrityError(f"jpeg block at {off} has a bad length ({olen})")
+    _jxl_check(ic, payload, jlen, off)
+    try:
+        # numthreads=0: all cores for one image (restores run one block at a
+        # time); the output bytes do not depend on it and are CRC-checked.
+        jpeg = ic.jpegxl_decode_jpeg(payload, numthreads=0, out=bytearray(jlen))
+    except Exception as e:
+        raise IntegrityError(f"jpeg block at {off} does not decode: {e}") from e
+    return struct.pack("<II", 1, len(jpeg)) + bytes(jpeg)
+
+
 class NeuralCodec:
     """STUB. A learned image codec (e.g. a CompressAI scale-hyperprior model)
     would plug in here. It is deliberately not implemented: such codecs are
@@ -407,7 +541,7 @@ class NeuralCodec:
 
 class BlockCodec:
     def __init__(self, zstd_level=19, zlib_level: int | None = None, media_zstd_level=3,
-                 filters: bool = False):
+                 filters: bool = False, jpeg: bool = False):
         """Default: one zstd pass. zlib_level adds zlib as a second candidate
         (it almost never beats zstd at 19 and costs ~3x zstd-19's time on top);
         without zstandard installed, zlib-9 is used. Media blocks are only
@@ -418,9 +552,17 @@ class BlockCodec:
         filters=True also tries reversible byte-delta and x86 call/jump
         filters on generic packs (see _try_filters). Off by default so stores
         written without it stay byte-identical to earlier versions; readers
-        always understand both filter codecs."""
+        always understand both filter codecs.
+
+        jpeg=True also tries lossless JPEG XL transcoding on media blocks
+        that hold one JPEG file (see _jpeg_encode); needs imagecodecs to
+        write and to read such blocks back."""
         self.zstd_level = zstd_level
         self.filters = filters
+        if jpeg and not jpeg_recompress_available():
+            raise IntegrityError("--jpeg needs the imagecodecs package with JPEG XL support "
+                                 "(pip install imagecodecs)")
+        self.jpeg = jpeg
         self.media_zstd_level = media_zstd_level
         self.zlib_level = zlib_level if zlib_level is not None else (9 if zstd is None else None)
         self.zd = zstd.ZstdDecompressor() if zstd else None
@@ -477,6 +619,12 @@ class BlockCodec:
             filtered = self._try_filters(data, len(best))
             if filtered is not None:
                 best_codec, best = filtered
+        if self.jpeg and flags & FLAG_MEDIA and not flags & (FLAG_MANIFEST | FLAG_DICT):
+            jpeg = _single_jpeg(data)
+            if jpeg is not None:
+                out = _jpeg_encode(jpeg)
+                if out is not None and len(out) < len(best):
+                    best_codec, best = CODEC_JPEG, out
         crc = zlib.crc32(data) & 0xFFFFFFFF
         hdr = HDR.pack(BLOCK_MAGIC, flags | best_codec, len(data), len(best), crc)
         return hdr + best, {"codec": best_codec & CODEC_MASK, "dict": bool(best_codec & FLAG_USES_DICT),
@@ -563,6 +711,10 @@ class BlockCodec:
                 if not self.zd:
                     raise IntegrityError("bcj block but zstandard not installed")
                 data = _bcj_convert(_zstd_bounded(self.zd, payload, olen, off), False)
+            elif codec == CODEC_JPEG:
+                if not flags & FLAG_MEDIA:
+                    raise IntegrityError(f"jpeg block at {off} is not a media block")
+                data = _jpeg_decode(payload, olen, off)
             elif codec == CODEC_NEURAL:
                 data = self.neural.decode(payload, olen)
             else:
@@ -666,6 +818,14 @@ class Stats:
 
 def _encode_pack(chunks: list[bytes]) -> bytes:
     return struct.pack(f"<I{len(chunks)}I", len(chunks), *map(len, chunks)) + b"".join(chunks)
+
+
+def _single_jpeg(payload: bytes) -> bytes | None:
+    """The JPEG inside a one-chunk pack payload, else None."""
+    if len(payload) > 11 and payload[:4] == b"\x01\x00\x00\x00" and payload[8:11] == b"\xff\xd8\xff":
+        if struct.unpack_from("<I", payload, 4)[0] == len(payload) - 8:
+            return payload[8:]
+    return None
 
 
 def _decode_pack(payload: bytes) -> list[bytes]:
@@ -1360,12 +1520,13 @@ def _fmt(st: Stats) -> str:
 
 
 def _write(store: str, src: str, append: bool, level: int = 19, workers: int | None = None,
-           filters: bool = False) -> int:
+           filters: bool = False, jpeg: bool = False) -> int:
     if not os.path.isdir(src):
         print(f"error: {src} is not a directory", file=sys.stderr)
         return 2
     t0 = time.time()
-    w = StoreWriter(store, codec=BlockCodec(zstd_level=level, filters=filters), append=append, workers=workers)
+    w = StoreWriter(store, codec=BlockCodec(zstd_level=level, filters=filters, jpeg=jpeg),
+                    append=append, workers=workers)
     if w.recovered_bytes:
         print(f"note: discarded {w.recovered_bytes:,} bytes left by an interrupted earlier run",
               file=sys.stderr)
@@ -1396,6 +1557,9 @@ def main(argv) -> int:
         p.add_argument("--filters", action="store_true",
                        help="also try delta (audio/bitmaps) and x86 (programs) filters; smaller "
                             "stores for that data, which older hybridstore versions cannot read")
+        p.add_argument("--jpeg", action="store_true",
+                       help="recompress JPEG photos losslessly (typically 15-20%% smaller, restored "
+                            "byte for byte); needs `pip install imagecodecs` to write and to read")
     p = sub.add_parser("list", help="list snapshots")
     p.add_argument("store")
     p = sub.add_parser("unpack", help="restore a snapshot (default: newest)")
@@ -1408,10 +1572,10 @@ def main(argv) -> int:
     try:
         if a.cmd == "pack":
             return _write(a.store, a.input_dir, append=False, level=a.level, workers=a.workers,
-                          filters=a.filters)
+                          filters=a.filters, jpeg=a.jpeg)
         if a.cmd == "backup":
             return _write(a.store, a.input_dir, append=True, level=a.level, workers=a.workers,
-                          filters=a.filters)
+                          filters=a.filters, jpeg=a.jpeg)
         with StoreReader(a.store) as r:
             if a.cmd == "list":
                 print(f"{'#':>3}  {'created':19}  {'files':>7}  {'bytes':>15}  source")
