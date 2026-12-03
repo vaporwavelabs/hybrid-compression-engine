@@ -365,6 +365,156 @@ def _():
                 assert hs._delta_decode(enc, st) == d, (n, st)
 
 
+def photo_jpeg(w, h, seed, **save):
+    """A photo-like JPEG (gradient + texture + grain) made with Pillow."""
+    from PIL import Image
+    import numpy as np
+    r = np.random.default_rng(seed)
+    y, x = np.mgrid[0:h, 0:w]
+    base = np.stack([(x * 255 / w), (y * 255 / h), ((x + y) * 128 / (w + h))], -1)
+    tex = 40 * np.sin(x / (7 + seed)) [..., None] * np.cos(y / 11)[..., None]
+    img = np.clip(base + tex + r.normal(0, 12, (h, w, 3)), 0, 255).astype(np.uint8)
+    b = io.BytesIO()
+    Image.fromarray(img).save(b, "JPEG", **save)
+    return b.getvalue()
+
+
+HAVE_JXL = hs.jpeg_recompress_available()
+try:
+    import PIL  # noqa: F401  (test images are made with Pillow)
+except ImportError:
+    HAVE_JXL = False
+if not HAVE_JXL:
+    print("skip --jpeg checks (needs imagecodecs and Pillow)")
+
+
+def jpeg_check(name):
+    return check(name) if HAVE_JXL else (lambda fn: fn)
+
+
+@jpeg_check("--jpeg: JPEGs shrink, restore byte for byte, and other files are untouched")
+def _():
+    exif = b"\xff\xe1" + (2 + 3000).to_bytes(2, "big") + b"Exif\0\0" + bytes(range(256)) * 11 + b"x" * 178
+    j1 = photo_jpeg(640, 480, 1, quality=92)
+    files = {
+        "a.jpg": j1,
+        "b/progressive.jpg": photo_jpeg(500, 375, 2, quality=85, progressive=True, optimize=True),
+        "b/subsampled.jpeg": photo_jpeg(333, 251, 3, quality=75, subsampling=2),
+        "c/exif.jpg": j1[:2] + exif + j1[2:],
+        "c/trailer.jpg": photo_jpeg(300, 200, 4, quality=90) + b"MOTION-PHOTO-TRAILER" * 500,
+        "d/truncated.jpg": j1[:len(j1) // 2],
+        "d/not-really.jpg": b"\xff\xd8\xff" + os.urandom(5000),
+        "e/notes.txt": text(80_000, 31),
+    }
+    from PIL import Image
+    g = io.BytesIO(); Image.open(io.BytesIO(j1)).convert("L").save(g, "JPEG", quality=88)
+    files["c/gray.jpg"] = g.getvalue()
+    src = os.path.join(TMP, "jpg-src"); tree(src, files)
+    stores, sizes = {}, {}
+    real_time = hs.time.time
+    for jpeg, workers in ((False, 1), (True, 1), (True, 4)):
+        store = os.path.join(TMP, f"jpg-{jpeg}-{workers}.hcs")
+        w = hs.StoreWriter(store, codec=hs.BlockCodec(jpeg=jpeg), workers=workers)
+        w.add_tree(src)
+        hs.time.time = lambda: 1_700_000_000        # same manifest timestamp for the comparison
+        try:
+            st = w.close()
+        finally:
+            hs.time.time = real_time
+        stores[jpeg, workers], sizes[jpeg, workers] = store, st.store_bytes
+        if jpeg:
+            assert st.codec_counts["jpeg"] == 6, st.codec_counts
+        out = os.path.join(TMP, f"jpg-out-{jpeg}-{workers}")
+        with hs.StoreReader(store) as r:
+            r.unpack(out)
+            assert r.verify() == len(files)
+        same_tree(src, out)
+    assert open(stores[True, 1], "rb").read() == open(stores[True, 4], "rb").read()
+    jpeg_bytes = sum(len(v) for k, v in files.items() if k.endswith((".jpg", ".jpeg")))
+    saved = sizes[False, 1] - sizes[True, 1]
+    assert saved > jpeg_bytes * 0.08, (saved, jpeg_bytes)
+
+
+@jpeg_check("--jpeg blocks: damage, bad lengths and pixel bombs are refused before decoding")
+def _():
+    import tracemalloc
+    from PIL import Image
+    c = hs.BlockCodec(jpeg=True)
+    jpg = photo_jpeg(400, 300, 7, quality=90)
+    payload = hs._encode_pack([jpg])
+    block, info = c.encode(payload, hs.FLAG_MEDIA)
+    assert info["codec"] == hs.CODEC_JPEG, info
+    hdr, body = block[:hs.HDR.size], block[hs.HDR.size:]
+    assert c.decode_block(hdr, body, 0)[0] == payload
+    assert hs.BlockCodec().decode_block(hdr, body, 0)[0] == payload     # any reader with imagecodecs
+    magic, flags, olen, _, crc = hs.HDR.unpack(hdr)
+    def refused(fl, ol, bad):
+        try:
+            c.decode_block(hs.HDR.pack(magic, fl, ol, len(bad), crc), bad, 0)
+        except hs.IntegrityError:
+            return True
+        return False
+    for i in (len(body) // 3, len(body) // 2, len(body) - 3):
+        flipped = bytearray(body); flipped[i] ^= 0x22
+        assert refused(flags, olen, bytes(flipped)), i
+    assert refused(flags, olen, body[:len(body) // 2])
+    assert refused(flags, olen, b"")
+    assert refused(flags & ~hs.FLAG_MEDIA, olen, body)          # only media blocks may be jpeg
+    assert refused(flags, 8, body) and refused(flags, hs.JPEG_MAX_BYTES + 9, body)
+    assert refused(flags, olen - 1, body)                       # output buffer too small
+    # A flat 4000x4000 grey JPEG transcodes to < 2 KB. A header claiming it
+    # rebuilds a 1000-byte JPEG must be refused from the JPEG XL header alone.
+    flat = io.BytesIO(); Image.new("RGB", (4000, 4000), (128, 128, 128)).save(flat, "JPEG", quality=50)
+    bomb = hs._jxl_codec().jpegxl_encode_jpeg(flat.getvalue())
+    assert len(bomb) < 4096
+    tracemalloc.start()
+    assert refused(hs.FLAG_MEDIA | hs.CODEC_JPEG, 8 + 1000, bomb)
+    assert tracemalloc.get_traced_memory()[1] < 4 << 20
+    tracemalloc.stop()
+    # Without imagecodecs: a clear error, never a wrong file.
+    saved = hs._jxl
+    try:
+        hs._jxl = False
+        try:
+            hs.BlockCodec().decode_block(hdr, body, 0)
+        except hs.IntegrityError as e:
+            assert "imagecodecs" in str(e)
+        else:
+            raise AssertionError("decoded without imagecodecs")
+        try:
+            hs.BlockCodec(jpeg=True)
+        except hs.IntegrityError:
+            pass
+        else:
+            raise AssertionError("--jpeg accepted without imagecodecs")
+    finally:
+        hs._jxl = saved
+
+
+@jpeg_check("--jpeg skips JPEGs it cannot transcode or that are over the pixel limits")
+def _():
+    j = photo_jpeg(120, 80, 9, quality=90)
+    assert hs._jpeg_dims(j) == (120, 80)
+    assert hs._jpeg_dims(photo_jpeg(77, 55, 9, progressive=True)) == (77, 55)
+    for bad in (b"", b"\xff\xd8", j[:20], b"\xff\xd8\xff\xc9\x00\x11" + j[6:], b"\xff\xd8\xff\xda\x00\x02"):
+        assert hs._jpeg_dims(bad) is None, bad[:8]
+    assert hs._jpeg_encode(j[:len(j) // 2]) is None
+    saved = hs.JPEG_MAX_PIXELS
+    try:
+        hs.JPEG_MAX_PIXELS = 120 * 80 - 1
+        assert hs._jpeg_encode(j) is None
+        c = hs.BlockCodec(jpeg=True)
+        block, info = c.encode(hs._encode_pack([j]), hs.FLAG_MEDIA)
+        assert info["codec"] != hs.CODEC_JPEG
+    finally:
+        hs.JPEG_MAX_PIXELS = saved
+    assert hs._jpeg_encode(j) is not None
+    # Two-chunk packs and non-media blocks are never transcoded.
+    c = hs.BlockCodec(jpeg=True)
+    assert c.encode(hs._encode_pack([j, j]), hs.FLAG_MEDIA)[1]["codec"] != hs.CODEC_JPEG
+    assert c.encode(hs._encode_pack([j]), 0)[1]["codec"] != hs.CODEC_JPEG
+
+
 @check("restore refuses Windows device names, trailing dots and escaping paths")
 def _():
     for bad in ("../x", "a/../../x", "/abs", "a//b", "a/./b", "nul\0x"):

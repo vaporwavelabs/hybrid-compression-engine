@@ -2,3 +2,5 @@ numpy
 zstandard
 # optional: only needed by bench.py to generate image samples
 Pillow
+# optional: only needed for --jpeg (lossless JPEG recompression) and to read such stores
+imagecodecs

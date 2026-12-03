@@ -22,13 +22,13 @@ It lists five Phase I bugs and Phase II fixes: a naive XOR boundary test (fix: a
 | `bench_results.txt` | Output of the original benchmark run (Linux container, v1 engine) |
 | `bench_results_3090.txt` | Output of the latest benchmark run on a Windows 11 / RTX 3090 PC |
 
-Requirements: Python 3.10+, numpy, `zstandard` (optional; without it only zlib is used), and Pillow (optional, for near-duplicate image hashing).
+Requirements: Python 3.10+, numpy, `zstandard` (optional; without it only zlib is used), Pillow (optional, for near-duplicate image hashing), and `imagecodecs` (optional, only for `--jpeg`).
 
 ### Commands
 
 ```
-python hybridstore.py pack   <input_dir> <store> [--level N] [--workers N]  # new store (overwrites)
-python hybridstore.py backup <input_dir> <store> [--level N] [--workers N]  # add a snapshot; creates the store if missing
+python hybridstore.py pack   <input_dir> <store> [--level N] [--workers N] [--filters] [--jpeg]  # new store (overwrites)
+python hybridstore.py backup <input_dir> <store> [--level N] [--workers N] [--filters] [--jpeg]  # add a snapshot; creates the store if missing
 python hybridstore.py list   <store>                             # show snapshots
 python hybridstore.py unpack <store> <output_dir> [--snapshot N] # default: newest snapshot
 python hybridstore.py verify <store>                             # check every file of every snapshot
@@ -64,6 +64,17 @@ Measured on the Ryzen 7 5800 (8 cores) with real folders on the G: drive (a SATA
 | `stack_hat` (12,979 files) | 256 MB | 0.8 MB/s | 11.7 MB/s | 43 MB added in both |
 
 With many small files, the remaining limit is the single writer thread (per-chunk dedup lookups and manifest building), not compression: `--level 9` on `stack_hat` only reached 16 MB/s.
+
+### Lossless JPEG recompression (`--jpeg`, opt-in)
+
+`--jpeg` stores JPEG photos about 15-20% smaller and restores the original file byte for byte. It uses JPEG XL's JPEG transcoding (libjxl, through `pip install imagecodecs`): the JPEG's own DCT coefficients are re-coded with a stronger entropy coder, and everything else (markers, EXIF, padding, data after the end of the image) is kept as reconstruction data. Nothing is decoded to pixels or re-quantised, so it is not a lossy re-encode.
+
+* **Only when it is exact and smaller.** The writer decodes every transcoded JPEG again and keeps the result only if it rebuilds the input exactly and beats the usual zstd-3 media probe. JPEGs libjxl cannot take (arithmetic-coded, truncated, damaged) are stored as before. Restores still check each block's CRC and each file's SHA-256.
+* **Format.** A new block codec (6, `jpeg`) holds the JPEG XL stream for a media block containing one whole JPEG file (up to 64 MiB). Without `--jpeg` stores are byte-identical to earlier versions. Reading a `--jpeg` store needs imagecodecs; without it, or with an older hybridstore, it stops with an error instead of restoring anything wrong.
+* **Hardened decoder.** Before decoding, the JPEG XL header must show one still frame of at most 134 megapixels and at most 256 pixels per byte of the JPEG the block header claims (real photos are 2-20; a flat grey 64 MP JPEG is about 170). The output goes into a buffer of exactly the claimed size. That keeps a tiny crafted block from asking for gigabytes. The writer only transcodes JPEGs inside the same limits.
+* **Speed.** Packing JPEG-heavy folders is slower (this 4-core container: 54 MB/s without, 11.5 MB/s with, on 31 MB of photos), and restoring them is too (0.2 s vs 1.8 s for the same 31 MB, about 17 MB/s), since each photo is rebuilt rather than copied.
+
+Measured on 29 real JPEGs (camera samples, OpenCV and YOLO test photos, 3.2 MB): 16.8% smaller store; the larger photos alone (> 30 KB) shrink 13-20% each. Small JPEGs dominated by EXIF data sometimes do better with zstd, which is still picked when it wins.
 
 ### How each Phase II fix is implemented
 
