@@ -2,7 +2,7 @@
 """Self-contained checks for hybridstore (run: python test_hybridstore.py).
 Needs git on PATH for the v1-compatibility test (it loads the v1 engine from
 commit 60ba952)."""
-import hashlib, importlib.util, io, os, random, shutil, subprocess, sys, tempfile
+import hashlib, importlib.util, io, os, random, shutil, subprocess, sys, tempfile, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -536,6 +536,177 @@ def _():
             hs._safe_parts(ok)
     finally:
         hs.os.name = saved
+
+
+def deflate_docs(seed):
+    """Files whose contents are deflate streams: zip (two levels, a stored
+    entry), Office-like zip, gzip (two members), tar.gz, PNG (several IDAT
+    chunks, filtered strategy), PDF (zlib streams plus one zlib cannot
+    reproduce), and a zip whose stream no zlib setting matches."""
+    import gzip, tarfile, zipfile
+    r = random.Random(seed)
+    txt = [text(r.randint(20_000, 90_000), seed * 10 + i) for i in range(6)]
+    def zipped(entries, level):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED, compresslevel=level) as z:
+            for name, data, method in entries:
+                z.writestr(zipfile.ZipInfo(name, (2024, 1, 2, 3, 4, 6)), data, compress_type=method)
+        return b.getvalue()
+    D, S = zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED
+    docx = zipped([("[Content_Types].xml", b"<Types>" + txt[0][:3000] + b"</Types>", D),
+                   ("word/document.xml", b"<w:document>" + txt[1] + b"</w:document>", D),
+                   ("word/media/image1.bin", os.urandom(5000), S)], 6)
+    tgz = io.BytesIO()
+    with tarfile.open(fileobj=tgz, mode="w:gz") as t:
+        for i in (2, 3):
+            info = tarfile.TarInfo(f"pkg/f{i}.txt"); info.size = len(txt[i]); info.mtime = 1_700_000_000
+            t.addfile(info, io.BytesIO(txt[i]))
+    gz2 = gzip.compress(txt[4], 9, mtime=0) + gzip.compress(txt[5][:20_000], 1, mtime=0)
+    # PNG: 16-bit-ish gradient rows with filter bytes, zlib Z_FILTERED, split IDATs
+    rows = b"".join(b"\x01" + bytes((x * 3 + y + r.randrange(4)) & 0xFF for x in range(600)) for y in range(200))
+    c = zlib.compressobj(6, zlib.DEFLATED, 15, 9, zlib.Z_FILTERED)
+    idat = c.compress(rows) + c.flush()
+    def chunk(t, d):
+        return len(d).to_bytes(4, "big") + t + d + (zlib.crc32(t + d) & 0xFFFFFFFF).to_bytes(4, "big")
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", (600).to_bytes(4, "big") + (200).to_bytes(4, "big") + b"\x08\x00\x00\x00\x00")
+           + b"".join(chunk(b"IDAT", idat[i:i + 8192]) for i in range(0, len(idat), 8192)) + chunk(b"IEND", b""))
+    rle = zlib.compressobj(6, zlib.DEFLATED, 15, 8, zlib.Z_RLE)
+    odd = rle.compress(txt[0][:30_000]) + rle.flush()            # Z_RLE: never tried, stays as is
+    pdf = (b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(zlib.compress(txt[1], 9))).encode()
+           + b" /Filter /FlateDecode >>\nstream\n" + zlib.compress(txt[1], 9) + b"\nendstream\nendobj\n2 0 obj\n<< >>\nstream\r\n" + zlib.compress(txt[2], 1)
+           + b"\nendstream\nendobj\n3 0 obj\n<< >>\nstream\n" + odd + b"\nendstream\nendobj\n%%EOF\n")
+    return {
+        "a.zip": zipped([("x/1.txt", txt[0], D), ("x/2.txt", txt[1], D), ("x/raw.bin", os.urandom(3000), S)], 6),
+        "b.zip": zipped([("y.txt", txt[2], D)], 9),
+        "doc/report.docx": docx,
+        "pkg.tar.gz": tgz.getvalue(),
+        "two-members.gz": gz2,
+        "img/gradient.png": png,
+        "doc/paper.pdf": pdf,
+        "odd.gz": b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" + odd[2:-4] + b"\x00" * 8,
+        "notes.txt": text(40_000, seed),
+    }
+
+
+@check("classic deflate port writes the same bytes as zlib; self-test digest matches")
+def _():
+    d = hs._selftest_input()
+    assert hashlib.sha256(b"".join(hs._deflate_classic(d, *p) for p in hs._SELFTEST_PARAMS)).hexdigest() \
+        == hs._SELFTEST_SHA256
+    assert hs.zlib_is_classic(), "this Python's zlib is not classic zlib; the port cannot be cross-checked here"
+    r = random.Random(5)
+    for i in range(40):
+        kind = i % 4
+        if kind == 0:
+            data = os.urandom(r.randrange(0, 5000))
+        elif kind == 1:
+            data = bytes(r.choice(b"ab") for _ in range(r.randrange(0, 40_000)))
+        elif kind == 2:
+            data = text(r.randrange(0, 120_000), i)
+        else:
+            data = bytes(r.randrange(256) for _ in range(r.randrange(1, 60))) * r.randrange(1, 900)
+        p = (r.randrange(1, 10), r.choice((8, 9, r.randrange(1, 10))), r.choice((15, r.randrange(9, 16))),
+             r.choice((0, 1)), r.random() < 0.5)
+        assert hs._deflate_classic(data, *p) == hs._zlib_deflate(data, *p), (i, len(data), p)
+
+
+@check("--recompress: deflate files shrink and restore byte for byte, also with the pure-Python encoder")
+def _():
+    files = deflate_docs(1)
+    src = os.path.join(TMP, "rc-src"); tree(src, files)
+    stores, sizes = {}, {}
+    real_time = hs.time.time
+    for rc, workers in ((False, 1), (True, 1), (True, 4)):
+        store = os.path.join(TMP, f"rc-{rc}-{workers}.hcs")
+        w = hs.StoreWriter(store, codec=hs.BlockCodec(recompress=rc), workers=workers)
+        w.add_tree(src)
+        hs.time.time = lambda: 1_700_000_000
+        try:
+            st = w.close()
+        finally:
+            hs.time.time = real_time
+        stores[rc, workers], sizes[rc, workers] = store, st.store_bytes
+        assert st.codec_counts["rebuild"] == (7 if rc else 0), st.codec_counts
+        out = os.path.join(TMP, f"rc-out-{rc}-{workers}")
+        with hs.StoreReader(store) as r:
+            r.unpack(out)
+        same_tree(src, out)
+    assert open(stores[True, 1], "rb").read() == open(stores[True, 4], "rb").read()
+    assert sizes[True, 1] < sizes[False, 1] * 0.85, sizes
+    saved = hs._zlib_state
+    try:
+        hs._zlib_state = False                   # a Python whose zlib is zlib-ng
+        out = os.path.join(TMP, "rc-out-port")
+        with hs.StoreReader(stores[True, 1]) as r:
+            r.unpack(out)
+            assert r.verify() == len(files)
+        same_tree(src, out)
+        assert hs.rebuild_recipe(files["a.zip"]) is None       # and it does not write recipes
+    finally:
+        hs._zlib_state = saved
+    rec = hs.rebuild_recipe(files["doc/paper.pdf"])
+    assert rec is not None and hs.rebuild_file(rec, len(files["doc/paper.pdf"])) == files["doc/paper.pdf"]
+    assert hs.struct.unpack_from("<I", rec, 4)[0] == 5     # copy, stream, copy, stream, copy (Z_RLE stream kept)
+    assert hs.rebuild_recipe(files["odd.gz"]) is None
+    assert hs.rebuild_recipe(files["notes.txt"]) is None
+
+
+@check("--recompress blocks: damage, bad sizes and inflate bombs are refused")
+def _():
+    c = hs.BlockCodec(recompress=True)
+    f = deflate_docs(2)["b.zip"]
+    payload = hs._encode_pack([f])
+    block, info = c.encode(payload, hs.FLAG_MEDIA)
+    assert info["codec"] == hs.CODEC_EXT, info
+    hdr, body = block[:hs.HDR.size], block[hs.HDR.size:]
+    assert hs.BlockCodec().decode_block(hdr, body, 0)[0] == payload
+    magic, flags, olen, _, crc = hs.HDR.unpack(hdr)
+    def refused(fl, ol, bad):
+        try:
+            c.decode_block(hs.HDR.pack(magic, fl, ol, len(bad), crc), bad, 0)
+        except hs.IntegrityError:
+            return True
+        return False
+    for i in (12, len(body) // 2, len(body) - 3):
+        flipped = bytearray(body); flipped[i] ^= 0x22
+        assert refused(flags, olen, bytes(flipped)), i
+    assert refused(flags, olen, body[:len(body) // 2]) and refused(flags, olen, b"")
+    assert refused(flags & ~hs.FLAG_MEDIA, olen, body)
+    assert refused(flags, olen - 1, body) and refused(flags, hs.WHOLE_MEDIA_MAX + 9, body)
+    assert refused(flags, olen, b"\x02" + body[1:])                  # unknown transform
+    zc = hs.zstd.ZstdCompressor(level=3)
+    def ext(recipe, claimed=None):
+        return b"\x01" + hs.struct.pack("<Q", len(recipe) if claimed is None else claimed) + zc.compress(recipe)
+    assert refused(flags, olen, ext(b"x" * 100, hs.REBUILD_MAX + 1))
+    # A recipe that inflates to 200 MB from a 1 MB file must not be accepted
+    # unless its declared sizes add up; a forged table is refused before any
+    # deflate work.
+    bad = hs.REBUILD_MAGIC + hs.struct.pack("<I", 1) + hs.struct.pack("<B5BII", 1, 0, 6, 8, 15, 0, 1000, 10) + b"a" * 1000
+    assert refused(flags, 8 + 11, ext(bad)) and refused(flags, 8 + 10, ext(bad))
+    bad = hs.REBUILD_MAGIC + hs.struct.pack("<I", 1) + hs.struct.pack("<B5BII", 1, 0, 0, 8, 15, 0, 10, 10) + b"a" * 10
+    assert refused(flags, 8 + 10, ext(bad))                          # level 0 is not a setting it writes
+    big = os.path.join(TMP, "bomb.zip")
+    import zipfile
+    with zipfile.ZipFile(big, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("zeros", b"\0" * (4 << 20))
+    saved = hs.REBUILD_MAX
+    try:
+        hs.REBUILD_MAX = 2 << 20                 # writer skips streams that inflate past the limit
+        assert hs.rebuild_recipe(open(big, "rb").read()) is None
+    finally:
+        hs.REBUILD_MAX = saved
+    assert hs.rebuild_recipe(open(big, "rb").read()) is not None
+
+
+@check("--filters tries delta strides 6 and 8 (16-bit RGB / RGBA samples)")
+def _():
+    import numpy as np
+    y, x = np.mgrid[0:300, 0:400]
+    img = np.stack([np.sin(x / 37.0 + c) * 20000 + 30000 + y * 15 for c in range(4)], -1).astype("<u2")
+    for ch, stride in ((3, 6), (4, 8)):
+        data = img[..., :ch].tobytes()
+        block, info = hs.BlockCodec(filters=True).encode(hs._encode_pack([data]), 0)
+        assert info["codec"] == hs.CODEC_DELTA and block[hs.HDR.size] == stride, (ch, info, block[hs.HDR.size])
 
 
 @check("store text cannot drive the terminal in `list`")

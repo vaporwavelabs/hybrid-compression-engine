@@ -22,13 +22,13 @@ It lists five Phase I bugs and Phase II fixes: a naive XOR boundary test (fix: a
 | `bench_results.txt` | Output of the original benchmark run (Linux container, v1 engine) |
 | `bench_results_3090.txt` | Output of the latest benchmark run on a Windows 11 / RTX 3090 PC |
 
-Requirements: Python 3.10+, numpy, `zstandard` (optional; without it only zlib is used), Pillow (optional, for near-duplicate image hashing), and `imagecodecs` (optional, only for `--jpeg`).
+Requirements: Python 3.10+, numpy, `zstandard` (optional; without it only zlib is used), Pillow (optional, for near-duplicate image hashing), and `imagecodecs` (optional, only for `--jpeg`). `--recompress` needs nothing extra.
 
 ### Commands
 
 ```
-python hybridstore.py pack   <input_dir> <store> [--level N] [--workers N] [--filters] [--jpeg]  # new store (overwrites)
-python hybridstore.py backup <input_dir> <store> [--level N] [--workers N] [--filters] [--jpeg]  # add a snapshot; creates the store if missing
+python hybridstore.py pack   <input_dir> <store> [--level N] [--workers N] [--filters] [--jpeg] [--recompress] [--max]  # new store (overwrites)
+python hybridstore.py backup <input_dir> <store> [--level N] [--workers N] [--filters] [--jpeg] [--recompress] [--max]  # add a snapshot; creates the store if missing
 python hybridstore.py list   <store>                             # show snapshots
 python hybridstore.py unpack <store> <output_dir> [--snapshot N] # default: newest snapshot
 python hybridstore.py verify <store>                             # check every file of every snapshot
@@ -75,6 +75,29 @@ With many small files, the remaining limit is the single writer thread (per-chun
 * **Speed.** Packing JPEG-heavy folders is slower (this 4-core container: 54 MB/s without, 11.5 MB/s with, on 31 MB of photos), and restoring them is too (0.2 s vs 1.8 s for the same 31 MB, about 17 MB/s), since each photo is rebuilt rather than copied.
 
 Measured on 29 real JPEGs (camera samples, OpenCV and YOLO test photos, 3.2 MB): 16.8% smaller store; the larger photos alone (> 30 KB) shrink 13-20% each. Small JPEGs dominated by EXIF data sometimes do better with zstd, which is still picked when it wins.
+
+### Deflate rebuild (`--recompress`, opt-in)
+
+Zip-based files (zip, docx/xlsx/pptx, odt, epub, jar, whl, apk), gzip files (.gz, .tgz, .svgz), PNG and PDF keep their contents as deflate streams, which zstd cannot shrink further. With `--recompress` the store keeps those streams *inflated*, together with the zlib settings that wrote them (level, memLevel, window, strategy), and compresses the result with zstd. On restore, zlib runs again with the same settings and the original file comes back byte for byte. `--max` turns on `--filters`, `--recompress` and, when imagecodecs is installed, `--jpeg`.
+
+* **Only when it is exact.** A stream is used only if some zlib setting reproduces it exactly; the whole file is then rebuilt once and compared with the original before anything is written. Streams no setting reproduces (Microsoft Office writes its own deflate, for example), and everything between streams, are kept as they are. Restores still check each block's CRC and each file's SHA-256.
+* **Any Python can restore.** Python 3.14 on Windows (and Fedora's Python) ship zlib-ng, which writes different deflate bytes for the same settings. The store therefore never trusts the running zlib blindly: a self-test against known classic-zlib output decides whether it can be used, and otherwise restore uses a built-in pure-Python port of classic zlib's encoder (byte-identical to zlib in 1,200 randomised comparisons; slow, about 0.3 MB/s). Packing needs classic zlib (Python 3.13 or earlier on Windows); on zlib-ng it prints a note and stores those files as before.
+* **Format.** Codec 7 is now an extension codec whose first payload byte names the transform (1 = deflate rebuild), so later transforms do not need new codec numbers. Without `--recompress` stores are byte-identical to earlier versions; an older hybridstore stops with "unknown codec 7" instead of restoring anything wrong.
+* **Hardened decoder.** The recipe may be at most 256 MiB inflated, its zstd frame must declare that size, and its segment table must add up to the exact file size before any deflate work starts. The writer stops inflating a file once it passes the same limit.
+* **Limits.** Only files stored whole (media up to 64 MiB) are rebuilt. Two versions of the same document still dedup only when identical; chunking the inflated contents would also dedup edits, and is a possible next step.
+
+Measured on real files from PyPI packages (this 4-core container, zstd level 19, sizes are the store):
+
+| Files | Input | Default store | `--recompress` | Change |
+|---|---:|---:|---:|---:|
+| 5 wheels (zip) | 26.4 MB | 26.1 MB | 18.0 MB | -31.2% |
+| 2 source .tar.gz | 5.9 MB | 5.9 MB | 4.0 MB | -31.7% |
+| 150 PNG (various encoders) | 4.6 MB | 4.3 MB | 3.6 MB | -17.7% |
+| 80 docx/pptx/xlsx (mostly Office-made) | 8.1 MB | 5.2 MB | 5.0 MB | -3.8% |
+| 40 PDF | 14.2 MB | 5.2 MB | 5.1 MB | -1.6% |
+| all 277 | 59.2 MB | 46.8 MB | 35.7 MB | -23.7% |
+
+Packing those 59 MB took 33 s instead of 0.6 s (zstd level 19 now runs on about 180 MB of inflated data; `--level 9` is much faster), and unpacking 5.4 s. `--filters` now also tries delta strides 6 and 8 (16-bit RGB and RGBA samples): 11% smaller on a set of TIFFs, readable by earlier v2 readers.
 
 ### How each Phase II fix is implemented
 
